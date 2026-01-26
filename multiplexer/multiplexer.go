@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/cursork/multapl/ride"
@@ -394,6 +398,17 @@ func (m *Multiplexer) routeToDyalog(client *Client, msg *ride.Message, raw []byt
 		return // silently ignore
 	}
 
+	// Intercept ⍝← commands for script execution
+	if cmd == "Execute" {
+		if text, ok := msg.Args["text"].(string); ok {
+			trimmed := strings.TrimSpace(text)
+			if strings.HasPrefix(trimmed, "⍝←") {
+				m.handleScriptCommand(client, trimmed)
+				return
+			}
+		}
+	}
+
 	// Forward to Dyalog
 	if err := m.dyalog.SendRaw(raw); err != nil {
 		log.Printf("failed to forward to dyalog: %v", err)
@@ -403,4 +418,76 @@ func (m *Multiplexer) routeToDyalog(client *Client, msg *ride.Message, raw []byt
 // Status returns the current multiplexer status.
 func (m *Multiplexer) Status() (primary int, secondary int) {
 	return m.clients.Count()
+}
+
+// handleScriptCommand executes a script from ~/.multapl/scripts/ based on ⍝← command.
+func (m *Multiplexer) handleScriptCommand(client *Client, line string) {
+	// Parse: "⍝←scriptname args..." -> scriptname, "args..."
+	content := strings.TrimPrefix(line, "⍝←")
+	parts := strings.SplitN(content, " ", 2)
+	scriptName := strings.TrimSpace(parts[0])
+	var args string
+	if len(parts) > 1 {
+		args = parts[1]
+	}
+
+	if scriptName == "" {
+		m.sendScriptOutput(client, line, "error: no script name provided\n")
+		return
+	}
+
+	// Reject script names with path separators to prevent directory traversal
+	if strings.ContainsAny(scriptName, "/\\") {
+		m.sendScriptOutput(client, line, "error: script name cannot contain path separators\n")
+		return
+	}
+
+	// Build script path
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		m.sendScriptOutput(client, line, fmt.Sprintf("error: cannot determine home directory: %v\n", err))
+		return
+	}
+	scriptPath := filepath.Join(homeDir, ".multapl", "scripts", scriptName)
+
+	// Check if script exists
+	if _, err := os.Stat(scriptPath); os.IsNotExist(err) {
+		m.sendScriptOutput(client, line, fmt.Sprintf("error: script not found: %s\n", scriptPath))
+		return
+	}
+
+	// Execute script with args split into separate arguments
+	var cmd *exec.Cmd
+	if args == "" {
+		cmd = exec.Command(scriptPath)
+	} else {
+		cmd = exec.Command(scriptPath, strings.Fields(args)...)
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		m.sendScriptOutput(client, line, fmt.Sprintf("%s\nerror: %v\n", string(output), err))
+		return
+	}
+
+	m.sendScriptOutput(client, line, string(output))
+}
+
+// sendScriptOutput sends the echoed input and script output back to the client.
+func (m *Multiplexer) sendScriptOutput(client *Client, input string, output string) {
+	// Echo the input back
+	if err := client.Send("EchoInput", map[string]any{"input": input + "\n"}); err != nil {
+		log.Printf("failed to echo input to client %d: %v", client.ID, err)
+	}
+
+	// Send the output
+	if output != "" {
+		if err := client.Send("AppendSessionOutput", map[string]any{"result": output}); err != nil {
+			log.Printf("failed to send script output to client %d: %v", client.ID, err)
+		}
+	}
+
+	// Reset prompt
+	if err := client.Send("SetPromptType", map[string]any{"type": 1}); err != nil {
+		log.Printf("failed to set prompt type for client %d: %v", client.ID, err)
+	}
 }
