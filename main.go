@@ -24,7 +24,9 @@ func main() {
 		dyalogPort    = flag.Int("port", 4501, "Dyalog RIDE port")
 		primaryPort   = flag.Int("primary", 4502, "Primary client port (full RIDE)")
 		secondaryPort = flag.Int("secondary", 4503, "Secondary client port (session only)")
+		rideLogPath   = flag.String("ridelog", "", "Log all RIDE messages to `file`")
 		showVersion   = flag.Bool("version", false, "Show version")
+		showHelp      = flag.Bool("help", false, "Show help")
 	)
 
 	flag.Usage = func() {
@@ -43,6 +45,11 @@ func main() {
 
 	flag.Parse()
 
+	if *showHelp {
+		flag.Usage()
+		os.Exit(0)
+	}
+
 	if *showVersion {
 		fmt.Printf("multapl %s\n", version)
 		os.Exit(0)
@@ -52,6 +59,7 @@ func main() {
 		DyalogAddr:    fmt.Sprintf("%s:%d", *dyalogHost, *dyalogPort),
 		PrimaryPort:   *primaryPort,
 		SecondaryPort: *secondaryPort,
+		RideLogPath:   *rideLogPath,
 	}
 
 	mux := multiplexer.New(cfg)

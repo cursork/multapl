@@ -19,6 +19,7 @@ type Config struct {
 	DyalogAddr    string // Address of Dyalog (host:port)
 	PrimaryPort   int    // Port for primary client (full RIDE)
 	SecondaryPort int    // Port for secondary clients (session only)
+	RideLogPath   string // Path to log all RIDE messages (empty = no logging)
 }
 
 // Multiplexer routes RIDE messages between Dyalog and multiple clients.
@@ -30,6 +31,10 @@ type Multiplexer struct {
 	// State cache for late-joining clients
 	cache   map[string][]byte
 	cacheMu sync.RWMutex
+
+	// RIDE message logging
+	rideLog     *log.Logger
+	rideLogFile *os.File
 
 	primaryListener   net.Listener
 	secondaryListener net.Listener
@@ -53,6 +58,17 @@ func New(cfg Config) *Multiplexer {
 
 // Start connects to Dyalog and begins accepting clients.
 func (m *Multiplexer) Start() error {
+	// Open ride log if configured
+	if m.cfg.RideLogPath != "" {
+		f, err := os.OpenFile(m.cfg.RideLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return fmt.Errorf("open ride log: %w", err)
+		}
+		m.rideLogFile = f
+		m.rideLog = log.New(f, "", log.LstdFlags|log.Lmicroseconds)
+		log.Printf("logging RIDE messages to %s", m.cfg.RideLogPath)
+	}
+
 	// Connect to Dyalog
 	log.Printf("connecting to Dyalog at %s", m.cfg.DyalogAddr)
 	conn, err := net.Dial("tcp", m.cfg.DyalogAddr)
@@ -116,6 +132,10 @@ func (m *Multiplexer) Stop() {
 		m.dyalog.Close()
 	}
 
+	if m.rideLogFile != nil {
+		m.rideLogFile.Close()
+	}
+
 	m.wg.Wait()
 }
 
@@ -145,9 +165,17 @@ func (m *Multiplexer) readFromDyalog() {
 	}
 }
 
+// logRide logs a RIDE message if ride logging is enabled.
+func (m *Multiplexer) logRide(format string, args ...any) {
+	if m.rideLog != nil {
+		m.rideLog.Printf(format, args...)
+	}
+}
+
 // routeFromDyalog routes a message from Dyalog to appropriate clients.
 func (m *Multiplexer) routeFromDyalog(msg *ride.Message, raw []byte) {
 	cmd := msg.Command
+	m.logRide("dyalog → clients  %s %s", cmd, string(raw))
 
 	// Cache certain messages for late joiners
 	if IsCacheable(cmd) {
@@ -392,6 +420,12 @@ func (m *Multiplexer) readFromClient(client *Client) {
 // routeToDyalog routes a message from a client to Dyalog.
 func (m *Multiplexer) routeToDyalog(client *Client, msg *ride.Message, raw []byte) {
 	cmd := msg.Command
+
+	clientType := "secondary"
+	if client.IsPrimary {
+		clientType = "primary"
+	}
+	m.logRide("client[%d/%s] → dyalog  %s %s", client.ID, clientType, cmd, string(raw))
 
 	// Check if this is a primary-only command from a secondary client
 	if !client.IsPrimary && IsPrimaryOnlyToDyalog(cmd) {
